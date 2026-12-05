@@ -64,6 +64,8 @@ type repoRow struct {
 	ImpactP99Ms      float64 `json:"impact_p99_ms"`
 	IncrementalMs    float64 `json:"incremental_ms"`
 	DBBytes          int64   `json:"db_bytes"`
+	CompactMs        float64 `json:"compact_ms,omitempty"`
+	CompactedDBBytes int64   `json:"compacted_db_bytes,omitempty"`
 	RSSBytes         int64   `json:"rss_bytes"`
 	BudgetViolations int     `json:"budget_violations"`
 	Skipped          string  `json:"skipped,omitempty"`
@@ -177,8 +179,17 @@ func runRepo(spec repoSpec, queries []string, budget budgets) repoRow {
 		row.Error = fmt.Sprintf("incremental: %v", err)
 	}
 
-	// --- 5. DB size ---------------------------------------------
+	// --- 5. DB size (pre- and post-compaction) ------------------
 	row.DBBytes = dbSizeBytes(storeDir)
+	if c, ok := g.(interface{ Compact() error }); ok {
+		tc := time.Now()
+		if cerr := c.Compact(); cerr == nil {
+			row.CompactMs = msSince(tc)
+			row.CompactedDBBytes = dbSizeBytes(storeDir)
+		} else {
+			row.Error = fmt.Sprintf("compact: %v", cerr)
+		}
+	}
 
 	// --- 6. Resident memory -------------------------------------
 	// Measured with the graph, indexer (search index) and query

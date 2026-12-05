@@ -1,6 +1,7 @@
 package store_treedb
 
 import (
+	"context"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -1507,4 +1508,22 @@ func (s *Store) AllRepoMemoryEstimates() map[string]graph.RepoMemoryEstimate {
 		_ = eit.Close()
 	}
 	return out
+}
+
+// Compact runs TreeDB full storage compaction (checkpoint + value-log rewrite/GC +
+// leaf-generation pack/GC + index vacuum + final checkpoint) so on-disk size
+// reflects compacted steady-state storage comparable to SQLite VACUUM + WAL truncate.
+func (s *Store) Compact() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	if err := s.db.Checkpoint(); err != nil {
+		return err
+	}
+	if _, err := s.db.CompactStorage(context.Background(), treedb.CompactStorageOptions{}); err != nil {
+		return err
+	}
+	return s.db.Checkpoint()
 }
