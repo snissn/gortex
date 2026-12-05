@@ -28,6 +28,7 @@ type budgets struct {
 }
 
 var benchCacheDir string
+var benchBackend = "sqlite"
 
 func main() {
 	repos := flag.String("repos", "gin,nestjs,react", "comma-separated repo set. Forms: preset slug (gin/nestjs/react/linux), owner/repo, https URL, or local:/path")
@@ -41,12 +42,14 @@ func main() {
 	budgetImpactMs := flag.Float64("budget-impact-p95-ms", 1.0, "fail when impact p95 exceeds this (0 disables)")
 	budgetSearchMs := flag.Float64("budget-search-p95-ms", 50.0, "fail when search p95 exceeds this (0 disables)")
 	budgetIndexMs := flag.Float64("budget-cold-index-ms", 0, "fail when cold-index exceeds this (0 disables, default off — repos vary too widely for a one-size budget)")
+	backend := flag.String("backend", "sqlite", "storage backend: sqlite | treedb")
 	strict := flag.Bool("strict", false, "exit 1 when any repo trips a budget gate")
 	flag.Parse()
 
 	// Resolve cache dir up front so runner.go can read it as a
 	// package global (avoids threading through every helper).
 	benchCacheDir = resolveCacheDir(*cacheDir)
+	benchBackend = strings.ToLower(strings.TrimSpace(*backend))
 
 	// Load query set.
 	queries, err := loadQueries(*queriesPath)

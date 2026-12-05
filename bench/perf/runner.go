@@ -27,6 +27,7 @@ import (
 	"github.com/zzet/gortex/internal/config"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graph/store_treedb"
 	"github.com/zzet/gortex/internal/indexer"
 	"github.com/zzet/gortex/internal/parser"
 	"github.com/zzet/gortex/internal/parser/languages"
@@ -99,12 +100,25 @@ func runRepo(spec repoSpec, queries []string, budget budgets) repoRow {
 		return row
 	}
 	defer func() { _ = os.RemoveAll(storeDir) }()
-	g, err := store_sqlite.Open(filepath.Join(storeDir, "bench.sqlite"))
-	if err != nil {
-		row.Error = fmt.Sprintf("open store: %v", err)
-		return row
+	var g graph.Store
+	var closeStore func() error
+	switch benchBackend {
+	case "treedb":
+		st, oerr := store_treedb.Open(filepath.Join(storeDir, "bench.treedb"))
+		if oerr != nil {
+			row.Error = fmt.Sprintf("open treedb store: %v", oerr)
+			return row
+		}
+		g, closeStore = st, st.Close
+	default:
+		st, oerr := store_sqlite.Open(filepath.Join(storeDir, "bench.sqlite"))
+		if oerr != nil {
+			row.Error = fmt.Sprintf("open store: %v", oerr)
+			return row
+		}
+		g, closeStore = st, st.Close
 	}
-	defer func() { _ = g.Close() }()
+	defer func() { _ = closeStore() }()
 
 	reg := parser.NewRegistry()
 	languages.RegisterAll(reg)

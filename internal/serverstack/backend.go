@@ -23,6 +23,7 @@ import (
 	"github.com/zzet/gortex/internal/daemon"
 	"github.com/zzet/gortex/internal/graph"
 	"github.com/zzet/gortex/internal/graph/store_sqlite"
+	"github.com/zzet/gortex/internal/graph/store_treedb"
 	"github.com/zzet/gortex/internal/platform"
 )
 
@@ -42,9 +43,32 @@ func OpenBackend(name, path string, logger *zap.Logger, allowRebuild bool, obser
 	return openBackendWithUpgradeOption(name, path, logger, allowRebuild, nil, observers...)
 }
 
+func effectiveBackendName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		name = strings.ToLower(strings.TrimSpace(os.Getenv("GORTEX_STORE")))
+	}
+	return name
+}
+
 func openBackendWithUpgradeOption(name, path string, logger *zap.Logger, allowRebuild bool, upgradeOption store_sqlite.Option, observers ...store_sqlite.MigrationObserver) (graph.Store, func() error, error) {
-	if err := checkBackend(name); err != nil {
+	eff := effectiveBackendName(name)
+	if err := checkBackend(eff); err != nil {
 		return nil, nil, err
+	}
+	if eff == "treedb" {
+		resolved, err := resolveBackendPath(path, "store.treedb")
+		if err != nil {
+			return nil, nil, err
+		}
+		if logger != nil {
+			logger.Info("opening treedb backend", zap.String("path", resolved))
+		}
+		st, err := store_treedb.Open(resolved)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open treedb store at %q: %w", resolved, err)
+		}
+		return st, st.Close, nil
 	}
 	resolved, err := resolveBackendPath(path, "store.sqlite")
 	if err != nil {
@@ -64,7 +88,7 @@ func openBackendWithUpgradeOption(name, path string, logger *zap.Logger, allowRe
 // reject an unusable name before touching the lock or the filesystem.
 func checkBackend(name string) error {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "", "sqlite", "sqlite3":
+	case "", "sqlite", "sqlite3", "treedb":
 		return nil
 	case "memory", "mem", "in-memory":
 		// Substituting sqlite here would write a caller who asked for a
@@ -73,7 +97,7 @@ func checkBackend(name string) error {
 		return errors.New("the in-memory backend is retired; use --backend sqlite --backend-path <path> " +
 			"(a throwaway path gives the old ephemeral behaviour)")
 	default:
-		return fmt.Errorf("unknown backend %q (expected: sqlite)", name)
+		return fmt.Errorf("unknown backend %q (expected: sqlite or treedb)", name)
 	}
 }
 
