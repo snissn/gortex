@@ -2,6 +2,7 @@ package store_treedb
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"iter"
 	"os"
@@ -33,6 +34,9 @@ type Store struct {
 	edgeSeq               atomic.Uint64
 	nodeCount             atomic.Int64
 	edgeCount             atomic.Int64
+	sfDocCount            atomic.Int64
+	sfTotalTokens         atomic.Int64
+	bulkDepth             int
 	receipts              receiptState
 }
 
@@ -47,9 +51,18 @@ func Open(dir string) (*Store, error) {
 		return nil, fmt.Errorf("store_treedb: mkdir %q: %w", dir, err)
 	}
 	opts := treedb.Options{
-		Dir:            dir,
-		MemtableMode:   "btree",
-		MemtableShards: 4,
+		Dir:                dir,
+		MemtableMode:       "btree",
+		MemtableShards:     2,
+		FlushThreshold:     8 << 20, // 8 MiB (vs 64 MiB default) to keep small-DB RSS low
+		MaxQueuedMemtables: 4,
+		JournalLanes:       1,
+		MaxWALBytes:        16 << 20,
+		Durability:         treedb.DurabilityWALOnRelaxed,
+		ValueLog: treedb.ValueLogOptions{
+			PointerThreshold:          1024,    // keep small node/edge records inline in B+Tree leaves
+			GroupedFrameCacheMaxBytes: 4 << 20, // 4 MiB cap (vs 64 MiB default)
+		},
 	}
 	return OpenWithOptions(opts)
 }
@@ -97,6 +110,10 @@ func (s *Store) initCounters() {
 	s.edgeCount.Store(ec)
 	if maxSeq > 0 {
 		s.edgeSeq.Store(maxSeq)
+	}
+	if raw, err := s.db.Get(symMetaStatsKey()); err == nil && len(raw) >= 16 {
+		s.sfDocCount.Store(int64(binary.LittleEndian.Uint64(raw[0:8])))
+		s.sfTotalTokens.Store(int64(binary.LittleEndian.Uint64(raw[8:16])))
 	}
 }
 
@@ -174,7 +191,7 @@ func (s *Store) putEdgeEntries(b treedb.Batch, id edgeIdentity, seq uint64, rec 
 	_ = b.Set(edgeKindKey(id), rec)
 	_ = b.Set(edgeFileKey(id), nil)
 	if graph.IsUnresolvedTarget(id.To) && !graph.IsFnValuePlaceholder(id.To) {
-		_ = b.Set(edgeUnresKey(id), rec)
+		_ = b.Set(edgeUnresKey(seq), rec)
 	}
 }
 
@@ -185,7 +202,7 @@ func (s *Store) deleteEdgeEntries(b treedb.Batch, id edgeIdentity, seq uint64) {
 	_ = b.Delete(edgeKindKey(id))
 	_ = b.Delete(edgeFileKey(id))
 	if graph.IsUnresolvedTarget(id.To) && !graph.IsFnValuePlaceholder(id.To) {
-		_ = b.Delete(edgeUnresKey(id))
+		_ = b.Delete(edgeUnresKey(seq))
 	}
 }
 
@@ -610,114 +627,7 @@ func (s *Store) RemoveEdge(from, to string, kind graph.EdgeKind) bool {
 }
 
 func (s *Store) EvictFile(filePath string) (nodesRemoved, edgesRemoved int) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	// 1. Collect nodes in filePath.
-	nPref := makePrefix(prefNodeFile, filePath)
-	it, err := s.db.Iterator(nPref, prefixEnd(nPref))
-	if err != nil {
-		return 0, 0
-	}
-	var nodeIDs []string
-	for ; it.Valid(); it.Next() {
-		k := it.Key()
-		if len(k) > len(nPref) {
-			nodeIDs = append(nodeIDs, unescapeSegment(k[len(nPref):]))
-		}
-	}
-	_ = it.Close()
-
-	var nodes []*graph.Node
-	if len(nodeIDs) > 0 {
-		keys := make([][]byte, len(nodeIDs))
-		for i, id := range nodeIDs {
-			keys[i] = nodeKey(id)
-		}
-		raws := s.getManyFast(keys)
-		for _, raw := range raws {
-			if len(raw) > 0 {
-				if n, err := decodeNode(raw); err == nil {
-					nodes = append(nodes, n)
-				}
-			}
-		}
-	}
-
-	// 2. Collect edges to remove: edges with FilePath == filePath, plus edges
-	// adjacent to any evicted node.
-	edgesToDelete := make(map[edgeIdentity]uint64)
-	ePref := makePrefix(prefEdgeFile, filePath)
-	eit, err := s.db.Iterator(ePref, prefixEnd(ePref))
-	if err == nil {
-		var pKeys [][]byte
-		for ; eit.Valid(); eit.Next() {
-			k := eit.Key()
-			if len(k) > len(ePref) {
-				pk := make([]byte, len(prefEdge)+len(k)-len(ePref))
-				copy(pk, prefEdge)
-				copy(pk[len(prefEdge):], k[len(ePref):])
-				pKeys = append(pKeys, pk)
-			}
-		}
-		_ = eit.Close()
-		if len(pKeys) > 0 {
-			raws := s.getManyFast(pKeys)
-			for _, raw := range raws {
-				if len(raw) > 0 {
-					if e, seq, err := decodeEdgeRecord(raw); err == nil {
-						edgesToDelete[identityOf(e)] = seq
-					}
-				}
-			}
-		}
-	}
-
-	for _, n := range nodes {
-		outPref := makePrefix(prefEdgeOut, n.ID)
-		if oit, err := s.db.Iterator(outPref, prefixEnd(outPref)); err == nil {
-			for ; oit.Valid(); oit.Next() {
-				if e, seq, err := decodeEdgeRecord(oit.Value()); err == nil {
-					edgesToDelete[identityOf(e)] = seq
-				}
-			}
-			_ = oit.Close()
-		}
-		inPref := makePrefix(prefEdgeIn, n.ID)
-		if iit, err := s.db.Iterator(inPref, prefixEnd(inPref)); err == nil {
-			for ; iit.Valid(); iit.Next() {
-				if e, seq, err := decodeEdgeRecord(iit.Value()); err == nil {
-					edgesToDelete[identityOf(e)] = seq
-				}
-			}
-			_ = iit.Close()
-		}
-	}
-
-	if len(nodes) == 0 && len(edgesToDelete) == 0 {
-		return 0, 0
-	}
-
-	b := s.db.NewBatchWithSize(len(nodes)*8 + len(edgesToDelete)*6)
-	defer b.Close()
-
-	for _, n := range nodes {
-		_ = b.Delete(nodeKey(n.ID))
-		s.deleteNodeIndexes(b, n)
-	}
-	for id, seq := range edgesToDelete {
-		s.deleteEdgeEntries(b, id, seq)
-	}
-	_ = b.Write()
-	if len(nodes) > 0 {
-		s.nodeCount.Add(-int64(len(nodes)))
-	}
-	if len(edgesToDelete) > 0 {
-		s.edgeCount.Add(-int64(len(edgesToDelete)))
-		s.edgeIdentityRevisions.Add(int64(len(edgesToDelete)))
-	}
-	s.receipts.recordEvictedNodes(nodes)
-	return len(nodes), len(edgesToDelete)
+	return s.EvictFiles([]string{filePath})
 }
 
 func (s *Store) EvictRepo(repoPrefix string) (nodesRemoved, edgesRemoved int) {

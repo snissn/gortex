@@ -29,6 +29,12 @@ var (
 	prefEdgeKind   = []byte("ek\x00")
 	prefEdgeFile   = []byte("ef\x00")
 	prefEdgeUnres  = []byte("eu\x00")
+
+	prefFileMtime = []byte("fm\x00")
+	prefSymDoc    = []byte("sf_doc\x00")
+	prefSymRepo   = []byte("sf_repo\x00")
+	prefSymTok    = []byte("sf_tok\x00")
+	prefSymMeta   = []byte("sf_meta\x00")
 )
 
 func appendEscaped(dst []byte, s string) []byte {
@@ -244,6 +250,15 @@ func decodeEdgeRecord(b []byte) (*graph.Edge, uint64, error) {
 	return e, seq, err
 }
 
+func decodeEdgeRecordLight(b []byte) (*graph.Edge, uint64, error) {
+	if len(b) < 9 {
+		return nil, 0, fmt.Errorf("truncated edge record")
+	}
+	seq := binary.BigEndian.Uint64(b[:8])
+	e, err := decodeEdgeLight(b[8:])
+	return e, seq, err
+}
+
 func edgeRecordPayload(b []byte) []byte {
 	if len(b) < 8 {
 		return nil
@@ -269,12 +284,110 @@ func edgeFileKey(id edgeIdentity) []byte {
 	return buf
 }
 
-func edgeUnresKey(id edgeIdentity) []byte {
-	suf := id.suffix()
-	buf := make([]byte, 0, len(prefEdgeUnres)+len(suf))
-	buf = append(buf, prefEdgeUnres...)
-	buf = append(buf, suf...)
+func edgeUnresKey(seq uint64) []byte {
+	buf := make([]byte, len(prefEdgeUnres)+8)
+	copy(buf, prefEdgeUnres)
+	binary.BigEndian.PutUint64(buf[len(prefEdgeUnres):], seq)
 	return buf
+}
+
+func parseEdgeUnresSeq(key []byte) (uint64, bool) {
+	if len(key) != len(prefEdgeUnres)+8 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(key[len(prefEdgeUnres):]), true
+}
+
+func fileMtimeKey(repoPrefix, filePath string) []byte {
+	return makeKey(prefFileMtime, repoPrefix, filePath)
+}
+
+func fileMtimeRepoPrefix(repoPrefix string) []byte {
+	return makePrefix(prefFileMtime, repoPrefix)
+}
+
+func symDocKey(nodeID string) []byte {
+	return makeKey(prefSymDoc, nodeID)
+}
+
+func symRepoKey(repoPrefix, nodeID string) []byte {
+	return makeKey(prefSymRepo, repoPrefix, nodeID)
+}
+
+func symRepoPrefix(repoPrefix string) []byte {
+	return makePrefix(prefSymRepo, repoPrefix)
+}
+
+func symTokKey(token, nodeID string) []byte {
+	return makeKey(prefSymTok, token, nodeID)
+}
+
+func symTokPrefix(token string) []byte {
+	buf := make([]byte, 0, len(prefSymTok)+len(token))
+	buf = append(buf, prefSymTok...)
+	buf = appendEscaped(buf, token)
+	return buf
+}
+
+func symMetaStatsKey() []byte {
+	return makeKey(prefSymMeta, "stats")
+}
+
+func encodeSymDoc(repoPrefix string, docLen uint32, uniqueTokens []string) []byte {
+	n := 16 + len(repoPrefix) + len(uniqueTokens)*8
+	buf := make([]byte, 0, n)
+	buf = append(buf, 1) // version 1
+	buf = appendStr(buf, repoPrefix)
+	buf = binary.AppendUvarint(buf, uint64(docLen))
+	buf = binary.AppendUvarint(buf, uint64(len(uniqueTokens)))
+	for _, tok := range uniqueTokens {
+		buf = appendStr(buf, tok)
+	}
+	return buf
+}
+
+func decodeSymDoc(b []byte) (repoPrefix string, docLen uint32, uniqueTokens []string, err error) {
+	if len(b) < 1 || b[0] != 1 {
+		return "", 0, nil, fmt.Errorf("unsupported symdoc version")
+	}
+	b = b[1:]
+	if repoPrefix, b, err = readStr(b); err != nil {
+		return "", 0, nil, err
+	}
+	dl, m := binary.Uvarint(b)
+	if m <= 0 {
+		return "", 0, nil, fmt.Errorf("corrupt symdoc docLen")
+	}
+	docLen = uint32(dl)
+	b = b[m:]
+	cnt, m := binary.Uvarint(b)
+	if m <= 0 {
+		return "", 0, nil, fmt.Errorf("corrupt symdoc token count")
+	}
+	b = b[m:]
+	uniqueTokens = make([]string, 0, cnt)
+	for i := uint64(0); i < cnt; i++ {
+		var tok string
+		if tok, b, err = readStr(b); err != nil {
+			return "", 0, nil, err
+		}
+		uniqueTokens = append(uniqueTokens, tok)
+	}
+	return repoPrefix, docLen, uniqueTokens, nil
+}
+
+func encodeSymPosting(tf, docLen uint16) []byte {
+	var buf [4]byte
+	binary.LittleEndian.PutUint16(buf[0:2], tf)
+	binary.LittleEndian.PutUint16(buf[2:4], docLen)
+	return buf[:]
+}
+
+func decodeSymPosting(b []byte) (tf, docLen uint16, ok bool) {
+	if len(b) < 4 {
+		return 0, 0, false
+	}
+	return binary.LittleEndian.Uint16(b[0:2]), binary.LittleEndian.Uint16(b[2:4]), true
 }
 
 // Binary serialization helpers (fast, allocation-light, preserves all fields
@@ -367,6 +480,14 @@ func encodeNode(n *graph.Node) []byte {
 }
 
 func decodeNode(b []byte) (*graph.Node, error) {
+	return decodeNodeWithMeta(b, true)
+}
+
+func decodeNodeLight(b []byte) (*graph.Node, error) {
+	return decodeNodeWithMeta(b, false)
+}
+
+func decodeNodeWithMeta(b []byte, includeMeta bool) (*graph.Node, error) {
 	if len(b) < 1 || b[0] != 1 {
 		return nil, fmt.Errorf("unsupported node encoding version")
 	}
@@ -434,8 +555,10 @@ func decodeNode(b []byte) (*graph.Node, error) {
 		n.FetchedAt = time.Unix(0, ns).UTC()
 		b = b[m:]
 	}
-	if n.Meta, _, err = readMeta(b); err != nil {
-		return nil, err
+	if includeMeta {
+		if n.Meta, _, err = readMeta(b); err != nil {
+			return nil, err
+		}
 	}
 	return &n, nil
 }
@@ -472,6 +595,14 @@ func encodeEdge(e *graph.Edge) []byte {
 }
 
 func decodeEdge(b []byte) (*graph.Edge, error) {
+	return decodeEdgeWithMeta(b, true)
+}
+
+func decodeEdgeLight(b []byte) (*graph.Edge, error) {
+	return decodeEdgeWithMeta(b, false)
+}
+
+func decodeEdgeWithMeta(b []byte, includeMeta bool) (*graph.Edge, error) {
 	if len(b) < 1 || b[0] != 1 {
 		return nil, fmt.Errorf("unsupported edge encoding version")
 	}
@@ -529,8 +660,10 @@ func decodeEdge(b []byte) (*graph.Edge, error) {
 	if e.Alias, b, err = readStr(b); err != nil {
 		return nil, err
 	}
-	if e.Meta, _, err = readMeta(b); err != nil {
-		return nil, err
+	if includeMeta {
+		if e.Meta, _, err = readMeta(b); err != nil {
+			return nil, err
+		}
 	}
 	return &e, nil
 }
