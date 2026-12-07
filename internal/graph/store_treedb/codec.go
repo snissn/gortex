@@ -89,6 +89,110 @@ func appendLineBE(dst []byte, line int) []byte {
 	return binary.BigEndian.AppendUint64(dst, u)
 }
 
+func decodeLineBE(b []byte) (int, bool) {
+	if len(b) < 8 {
+		return 0, false
+	}
+	u := binary.BigEndian.Uint64(b[:8]) ^ (uint64(1) << 63)
+	return int(int64(u)), true
+}
+
+func readEscapedSegment(b []byte) (string, []byte, bool) {
+	for i := 0; i < len(b); i++ {
+		if b[i] == 0x00 {
+			return unescapeSegment(b[:i]), b[i+1:], true
+		}
+	}
+	return "", nil, false
+}
+
+// parseEdgeIdentitySuffix decodes <From>\x00<To>\x00<Kind>\x00<FilePath>\x00<LineBE>.
+func parseEdgeIdentitySuffix(b []byte) (edgeIdentity, bool) {
+	var id edgeIdentity
+	var ok bool
+	if id.From, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, false
+	}
+	if id.To, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, false
+	}
+	var kind string
+	if kind, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, false
+	}
+	id.Kind = graph.EdgeKind(kind)
+	if id.FilePath, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, false
+	}
+	if id.Line, ok = decodeLineBE(b); !ok {
+		return edgeIdentity{}, false
+	}
+	return id, true
+}
+
+// parseEdgeOutKey decodes eo\x00<From>\x00<LineBE>\x00<Kind>\x00<To>\x00<FilePath>.
+func parseEdgeOutKey(key []byte) (edgeIdentity, bool) {
+	if len(key) <= len(prefEdgeOut) {
+		return edgeIdentity{}, false
+	}
+	b := key[len(prefEdgeOut):]
+	var id edgeIdentity
+	var ok bool
+	if id.From, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, false
+	}
+	if len(b) < 9 || b[8] != 0x00 {
+		return edgeIdentity{}, false
+	}
+	if id.Line, ok = decodeLineBE(b[:8]); !ok {
+		return edgeIdentity{}, false
+	}
+	b = b[9:]
+	var kind string
+	if kind, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, false
+	}
+	id.Kind = graph.EdgeKind(kind)
+	if id.To, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, false
+	}
+	id.FilePath = unescapeSegment(b)
+	return id, true
+}
+
+// parseEdgeInKey decodes ei\x00<To>\x00<Kind>\x00<SeqBE>\x00<From>\x00<FilePath>\x00<LineBE>.
+func parseEdgeInKey(key []byte) (edgeIdentity, uint64, bool) {
+	if len(key) <= len(prefEdgeIn) {
+		return edgeIdentity{}, 0, false
+	}
+	b := key[len(prefEdgeIn):]
+	var id edgeIdentity
+	var ok bool
+	if id.To, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, 0, false
+	}
+	var kind string
+	if kind, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, 0, false
+	}
+	id.Kind = graph.EdgeKind(kind)
+	if len(b) < 9 || b[8] != 0x00 {
+		return edgeIdentity{}, 0, false
+	}
+	seq := binary.BigEndian.Uint64(b[:8])
+	b = b[9:]
+	if id.From, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, 0, false
+	}
+	if id.FilePath, b, ok = readEscapedSegment(b); !ok {
+		return edgeIdentity{}, 0, false
+	}
+	if id.Line, ok = decodeLineBE(b); !ok {
+		return edgeIdentity{}, 0, false
+	}
+	return id, seq, true
+}
+
 // prefixEnd returns the exclusive upper bound for a prefix scan, or nil if all
 // bytes are 0xff.
 func prefixEnd(prefix []byte) []byte {
@@ -230,15 +334,60 @@ func edgeInKey(id edgeIdentity, seq uint64) []byte {
 	return buf
 }
 
-// encodeEdgeRecord prepends an 8-byte sequence number to the encoded edge so
-// primary/adjacency records carry the exact edgeInKey sequence without altering
-// the logical payload comparison (payload starts at byte 8).
+// encodeEdgeRecord prepends an 8-byte sequence number to the key-elided v2
+// edge attribute payload (From/To/Kind/FilePath/Line are already in the key).
 func encodeEdgeRecord(e *graph.Edge, seq uint64) []byte {
-	payload := encodeEdge(e)
+	payload := encodeEdgeExtra(e)
 	rec := make([]byte, 8+len(payload))
 	binary.BigEndian.PutUint64(rec[:8], seq)
 	copy(rec[8:], payload)
 	return rec
+}
+
+func decodeEdgeSeq(b []byte) (uint64, bool) {
+	if len(b) < 8 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(b[:8]), true
+}
+
+func decodeEdgeRecordForID(id edgeIdentity, b []byte, includeMeta bool) (*graph.Edge, uint64, error) {
+	if len(b) < 9 {
+		return nil, 0, fmt.Errorf("truncated edge record")
+	}
+	seq := binary.BigEndian.Uint64(b[:8])
+	if b[8] == 1 {
+		e, err := decodeEdgeWithMeta(b[8:], includeMeta)
+		return e, seq, err
+	}
+	e, err := decodeEdgeExtraWithMeta(id, b[8:], includeMeta)
+	return e, seq, err
+}
+
+func decodeEdgeFromKeyVal(key, b []byte, includeMeta bool) (*graph.Edge, uint64, error) {
+	if len(b) < 9 {
+		return nil, 0, fmt.Errorf("truncated edge record")
+	}
+	seq := binary.BigEndian.Uint64(b[:8])
+	if b[8] == 1 {
+		e, err := decodeEdgeWithMeta(b[8:], includeMeta)
+		return e, seq, err
+	}
+	var id edgeIdentity
+	var ok bool
+	switch {
+	case len(key) > len(prefEdge) && key[0] == 'e' && key[1] == 0x00:
+		id, ok = parseEdgeIdentitySuffix(key[len(prefEdge):])
+	case len(key) > len(prefEdgeOut) && key[0] == 'e' && key[1] == 'o' && key[2] == 0x00:
+		id, ok = parseEdgeOutKey(key)
+	case len(key) > len(prefEdgeIn) && key[0] == 'e' && key[1] == 'i' && key[2] == 0x00:
+		id, _, ok = parseEdgeInKey(key)
+	}
+	if !ok {
+		return nil, 0, fmt.Errorf("cannot parse edge identity from key")
+	}
+	e, err := decodeEdgeExtraWithMeta(id, b[8:], includeMeta)
+	return e, seq, err
 }
 
 func decodeEdgeRecord(b []byte) (*graph.Edge, uint64, error) {
@@ -661,6 +810,98 @@ func decodeEdgeWithMeta(b []byte, includeMeta bool) (*graph.Edge, error) {
 		return nil, err
 	}
 	if includeMeta {
+		if e.Meta, _, err = readMeta(b); err != nil {
+			return nil, err
+		}
+	}
+	return &e, nil
+}
+
+// encodeEdgeExtra encodes only the non-key attributes of an Edge (version 2).
+// From, To, Kind, FilePath, and Line are omitted because they are already
+// encoded in the primary/adjacency key.
+func encodeEdgeExtra(e *graph.Edge) []byte {
+	buf := make([]byte, 0, 24+len(e.ConfidenceLabel)+len(e.Origin)+len(e.Tier)+len(e.Context)+len(e.Via))
+	buf = append(buf, 2) // version 2 (key-elided)
+	var flags byte
+	if e.CrossRepo {
+		flags |= 1
+	}
+	if e.NameOnly {
+		flags |= 2
+	}
+	if e.Provisional {
+		flags |= 4
+	}
+	if e.Confidence != 0 {
+		flags |= 8
+	}
+	if len(e.Meta) > 0 {
+		flags |= 16
+	}
+	buf = append(buf, flags)
+	if e.Confidence != 0 {
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(e.Confidence))
+	}
+	buf = appendStr(buf, e.ConfidenceLabel)
+	buf = appendStr(buf, e.Origin)
+	buf = appendStr(buf, e.Tier)
+	buf = appendStr(buf, e.Context)
+	buf = appendStr(buf, e.ReturnUsage)
+	buf = appendStr(buf, e.Via)
+	buf = appendStr(buf, e.Alias)
+	if len(e.Meta) > 0 {
+		buf = appendMeta(buf, e.Meta)
+	}
+	return buf
+}
+
+func decodeEdgeExtraWithMeta(id edgeIdentity, b []byte, includeMeta bool) (*graph.Edge, error) {
+	if len(b) < 2 || b[0] != 2 {
+		return nil, fmt.Errorf("unsupported compact edge encoding version")
+	}
+	flags := b[1]
+	b = b[2:]
+	e := graph.Edge{
+		From:        id.From,
+		To:          id.To,
+		Kind:        id.Kind,
+		FilePath:    id.FilePath,
+		Line:        id.Line,
+		CrossRepo:   (flags & 1) != 0,
+		NameOnly:    (flags & 2) != 0,
+		Provisional: (flags & 4) != 0,
+	}
+	if (flags & 8) != 0 {
+		if len(b) < 8 {
+			return nil, fmt.Errorf("truncated edge confidence")
+		}
+		e.Confidence = math.Float64frombits(binary.LittleEndian.Uint64(b[:8]))
+		b = b[8:]
+	}
+	var err error
+	if e.ConfidenceLabel, b, err = readStr(b); err != nil {
+		return nil, err
+	}
+	if e.Origin, b, err = readStr(b); err != nil {
+		return nil, err
+	}
+	if e.Tier, b, err = readStr(b); err != nil {
+		return nil, err
+	}
+	if e.Context, b, err = readStr(b); err != nil {
+		return nil, err
+	}
+	if e.ReturnUsage, b, err = readStr(b); err != nil {
+		return nil, err
+	}
+	if e.Via, b, err = readStr(b); err != nil {
+		return nil, err
+	}
+	if e.Alias, b, err = readStr(b); err != nil {
+		return nil, err
+	}
+	if (flags&16) != 0 && includeMeta {
 		if e.Meta, _, err = readMeta(b); err != nil {
 			return nil, err
 		}

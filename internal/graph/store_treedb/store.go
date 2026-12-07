@@ -51,20 +51,11 @@ func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("store_treedb: mkdir %q: %w", dir, err)
 	}
-	opts := treedb.Options{
-		Dir:                dir,
-		MemtableMode:       "btree",
-		MemtableShards:     2,
-		FlushThreshold:     8 << 20, // 8 MiB (vs 64 MiB default) to keep small-DB RSS low
-		MaxQueuedMemtables: 4,
-		JournalLanes:       1,
-		MaxWALBytes:        16 << 20,
-		Durability:         treedb.DurabilityWALOnRelaxed,
-		ValueLog: treedb.ValueLogOptions{
-			PointerThreshold:          1024,    // keep small node/edge records inline in B+Tree leaves
-			GroupedFrameCacheMaxBytes: 4 << 20, // 4 MiB cap (vs 64 MiB default)
-		},
-	}
+	opts := treedb.OptionsForEmbedded(treedb.ProfileWALOnFast, dir)
+	opts.MemtableMode = "btree"
+	opts.Durability = treedb.DurabilityWALOnRelaxed
+	opts.ValueLog.PointerThreshold = 1024 // keep small node/edge records inline in B+Tree leaves
+	opts.ValueLog.GroupedFrameCacheMaxBytes = 4 << 20
 	return OpenWithOptions(opts)
 }
 
@@ -102,7 +93,7 @@ func (s *Store) initCounters() {
 	if it, err := s.db.Iterator(prefEdge, prefixEnd(prefEdge)); err == nil {
 		for ; it.Valid(); it.Next() {
 			ec++
-			if _, seq, err := decodeEdgeRecord(it.Value()); err == nil && seq > maxSeq {
+			if seq, ok := decodeEdgeSeq(it.Value()); ok && seq > maxSeq {
 				maxSeq = seq
 			}
 		}
@@ -186,13 +177,26 @@ func (s *Store) nextEdgeSeq() uint64 {
 }
 
 func (s *Store) putEdgeEntries(b treedb.Batch, id edgeIdentity, seq uint64, rec []byte) {
-	_ = b.Set(edgePrimaryKey(id), rec)
+	suf := id.suffix()
+	pKey := make([]byte, len(prefEdge)+len(suf))
+	copy(pKey, prefEdge)
+	copy(pKey[len(prefEdge):], suf)
+	_ = b.Set(pKey, rec)
 	_ = b.Set(edgeOutKey(id), rec)
 	_ = b.Set(edgeInKey(id, seq), rec)
-	_ = b.Set(edgeKindKey(id), rec)
-	_ = b.Set(edgeFileKey(id), nil)
+	// Secondary kind/file/unresolved indexes are pointer-only (no duplicated edge payload).
+	kKey := make([]byte, 0, len(prefEdgeKind)+len(id.Kind)+1+len(suf))
+	kKey = append(kKey, prefEdgeKind...)
+	kKey = appendSegment(kKey, string(id.Kind))
+	kKey = append(kKey, suf...)
+	_ = b.Set(kKey, nil)
+	fKey := make([]byte, 0, len(prefEdgeFile)+len(id.FilePath)+1+len(suf))
+	fKey = append(fKey, prefEdgeFile...)
+	fKey = appendSegment(fKey, id.FilePath)
+	fKey = append(fKey, suf...)
+	_ = b.Set(fKey, nil)
 	if graph.IsUnresolvedTarget(id.To) && !graph.IsFnValuePlaceholder(id.To) {
-		_ = b.Set(edgeUnresKey(seq), rec)
+		_ = b.Set(edgeUnresKey(seq), suf)
 	}
 }
 
@@ -315,10 +319,10 @@ func (s *Store) AddBatch(nodes []*graph.Node, edges []*graph.Edge) {
 		}
 		var seq uint64
 		if len(oldRaw) >= 8 {
-			if bytes.Equal(edgeRecordPayload(oldRaw), encodeEdge(e)) {
+			if bytes.Equal(edgeRecordPayload(oldRaw), encodeEdgeExtra(e)) {
 				continue
 			}
-			_, seq, _ = decodeEdgeRecord(oldRaw)
+			seq, _ = decodeEdgeSeq(oldRaw)
 		} else {
 			seq = s.nextEdgeSeq()
 			newEdges++
@@ -378,7 +382,7 @@ func (s *Store) SetEdgeProvenanceBatch(batch []graph.EdgeProvenanceUpdate) int {
 		if u.Edge == nil || i >= len(existing) || len(existing[i]) == 0 {
 			continue
 		}
-		stored, seq, err := decodeEdgeRecord(existing[i])
+		stored, seq, err := decodeEdgeRecordForID(ids[i], existing[i], true)
 		if err != nil {
 			continue
 		}
@@ -543,7 +547,7 @@ func (s *Store) ReindexEdges(batch []graph.EdgeReindex) {
 	// Delete all freed keys from DB first (including their old edgeInKey seq).
 	for id := range freedFromDB {
 		if oldRaw, ok := existedInDB[id]; ok {
-			_, oldSeq, _ := decodeEdgeRecord(oldRaw)
+			oldSeq, _ := decodeEdgeSeq(oldRaw)
 			s.deleteEdgeEntries(b, id, oldSeq)
 			wrote = true
 			revisions++
@@ -561,12 +565,12 @@ func (s *Store) ReindexEdges(batch []graph.EdgeReindex) {
 	}
 	for id, e := range refreshedStationary {
 		oldRaw, ok := existedInDB[id]
-		if ok && bytes.Equal(edgeRecordPayload(oldRaw), encodeEdge(e)) {
+		if ok && bytes.Equal(edgeRecordPayload(oldRaw), encodeEdgeExtra(e)) {
 			continue
 		}
 		var seq uint64
 		if ok {
-			_, seq, _ = decodeEdgeRecord(oldRaw)
+			seq, _ = decodeEdgeSeq(oldRaw)
 		} else {
 			seq = s.nextEdgeSeq()
 		}
@@ -608,8 +612,12 @@ func (s *Store) RemoveEdge(from, to string, kind graph.EdgeKind) bool {
 	}
 	var toDelete []delEntry
 	for ; it.Valid(); it.Next() {
-		if e, seq, err := decodeEdgeRecord(it.Value()); err == nil {
-			toDelete = append(toDelete, delEntry{id: identityOf(e), seq: seq})
+		if k := it.Key(); len(k) > len(prefEdge) {
+			if id, ok := parseEdgeIdentitySuffix(k[len(prefEdge):]); ok {
+				if seq, ok := decodeEdgeSeq(it.Value()); ok {
+					toDelete = append(toDelete, delEntry{id: id, seq: seq})
+				}
+			}
 		}
 	}
 	_ = it.Close()
@@ -671,8 +679,10 @@ func (s *Store) EvictRepo(repoPrefix string) (nodesRemoved, edgesRemoved int) {
 		outPref := makePrefix(prefEdgeOut, n.ID)
 		if oit, err := s.db.Iterator(outPref, prefixEnd(outPref)); err == nil {
 			for ; oit.Valid(); oit.Next() {
-				if e, seq, err := decodeEdgeRecord(oit.Value()); err == nil {
-					edgesToDelete[identityOf(e)] = seq
+				if id, ok := parseEdgeOutKey(oit.Key()); ok {
+					if seq, ok := decodeEdgeSeq(oit.Value()); ok {
+						edgesToDelete[id] = seq
+					}
 				}
 			}
 			_ = oit.Close()
@@ -680,8 +690,8 @@ func (s *Store) EvictRepo(repoPrefix string) (nodesRemoved, edgesRemoved int) {
 		inPref := makePrefix(prefEdgeIn, n.ID)
 		if iit, err := s.db.Iterator(inPref, prefixEnd(inPref)); err == nil {
 			for ; iit.Valid(); iit.Next() {
-				if e, seq, err := decodeEdgeRecord(iit.Value()); err == nil {
-					edgesToDelete[identityOf(e)] = seq
+				if id, seq, ok := parseEdgeInKey(iit.Key()); ok {
+					edgesToDelete[id] = seq
 				}
 			}
 			_ = iit.Close()
@@ -1045,7 +1055,7 @@ func (s *Store) scanEdgesByPrefix(pref []byte) []*graph.Edge {
 	defer it.Close()
 	var out []*graph.Edge
 	for ; it.Valid(); it.Next() {
-		if e, _, err := decodeEdgeRecord(it.Value()); err == nil {
+		if e, _, err := decodeEdgeFromKeyVal(it.Key(), it.Value(), true); err == nil {
 			out = append(out, e)
 		}
 	}
@@ -1161,15 +1171,26 @@ func (s *Store) DistinctExternalTargets(kinds []graph.EdgeKind, fileSuffix strin
 			continue
 		}
 		seenKind[kind] = struct{}{}
-		for e := range s.EdgesByKind(kind) {
-			if e == nil || !isExternalTargetID(e.To) {
-				continue
-			}
-			if fileSuffix != "" && !strings.HasSuffix(e.FilePath, fileSuffix) {
-				continue
-			}
-			targets[e.To] = struct{}{}
+		pref := makePrefix(prefEdgeKind, string(kind))
+		it, err := s.db.Iterator(pref, prefixEnd(pref))
+		if err != nil {
+			continue
 		}
+		for ; it.Valid(); it.Next() {
+			k := it.Key()
+			if len(k) <= len(pref) {
+				continue
+			}
+			id, ok := parseEdgeIdentitySuffix(k[len(pref):])
+			if !ok || !isExternalTargetID(id.To) {
+				continue
+			}
+			if fileSuffix != "" && !strings.HasSuffix(id.FilePath, fileSuffix) {
+				continue
+			}
+			targets[id.To] = struct{}{}
+		}
+		_ = it.Close()
 	}
 	if len(targets) == 0 {
 		return nil
@@ -1218,6 +1239,30 @@ func (s *Store) AllEdges() []*graph.Edge {
 	return s.scanEdgesByPrefix(prefEdge)
 }
 
+func (s *Store) loadEdgesByPrimarySuffixes(suffixes [][]byte, includeMeta bool) []*graph.Edge {
+	if len(suffixes) == 0 {
+		return nil
+	}
+	pKeys := make([][]byte, len(suffixes))
+	for i, suf := range suffixes {
+		pk := make([]byte, len(prefEdge)+len(suf))
+		copy(pk, prefEdge)
+		copy(pk[len(prefEdge):], suf)
+		pKeys[i] = pk
+	}
+	raws := s.getManyFast(pKeys)
+	out := make([]*graph.Edge, 0, len(raws))
+	for i, raw := range raws {
+		if len(raw) == 0 {
+			continue
+		}
+		if e, _, err := decodeEdgeFromKeyVal(pKeys[i], raw, includeMeta); err == nil {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 	return func(yield func(*graph.Edge) bool) {
 		pref := makePrefix(prefEdgeKind, string(kind))
@@ -1226,15 +1271,45 @@ func (s *Store) EdgesByKind(kind graph.EdgeKind) iter.Seq[*graph.Edge] {
 			return
 		}
 		defer it.Close()
+		const batchSize = 256
+		suffixes := make([][]byte, 0, batchSize)
+		flush := func() bool {
+			if len(suffixes) == 0 {
+				return true
+			}
+			edges := s.loadEdgesByPrimarySuffixes(suffixes, true)
+			suffixes = suffixes[:0]
+			for _, e := range edges {
+				if !yield(e) {
+					return false
+				}
+			}
+			return true
+		}
 		for ; it.Valid(); it.Next() {
-			e, _, err := decodeEdgeRecord(it.Value())
-			if err != nil {
+			if v := it.Value(); len(v) >= 9 && v[8] == 1 {
+				// Legacy v1 value fallback.
+				if e, _, err := decodeEdgeRecord(v); err == nil {
+					if !yield(e) {
+						return
+					}
+				}
 				continue
 			}
-			if !yield(e) {
-				return
+			k := it.Key()
+			if len(k) <= len(pref) {
+				continue
+			}
+			suf := make([]byte, len(k)-len(pref))
+			copy(suf, k[len(pref):])
+			suffixes = append(suffixes, suf)
+			if len(suffixes) >= batchSize {
+				if !flush() {
+					return
+				}
 			}
 		}
+		_ = flush()
 	}
 }
 
@@ -1270,15 +1345,36 @@ func (s *Store) EdgesWithUnresolvedTarget() iter.Seq[*graph.Edge] {
 			return
 		}
 		defer it.Close()
+		const batchSize = 256
+		suffixes := make([][]byte, 0, batchSize)
+		flush := func() bool {
+			if len(suffixes) == 0 {
+				return true
+			}
+			edges := s.loadEdgesByPrimarySuffixes(suffixes, true)
+			suffixes = suffixes[:0]
+			for _, e := range edges {
+				if !yield(e) {
+					return false
+				}
+			}
+			return true
+		}
 		for ; it.Valid(); it.Next() {
-			e, _, err := decodeEdgeRecord(it.Value())
-			if err != nil {
+			v := it.Value()
+			if len(v) == 0 {
 				continue
 			}
-			if !yield(e) {
-				return
+			suf := make([]byte, len(v))
+			copy(suf, v)
+			suffixes = append(suffixes, suf)
+			if len(suffixes) >= batchSize {
+				if !flush() {
+					return
+				}
 			}
 		}
+		_ = flush()
 	}
 }
 
@@ -1372,11 +1468,15 @@ func (s *Store) RepoStats() map[string]graph.GraphStats {
 	eit, err := s.db.Iterator(prefEdge, prefixEnd(prefEdge))
 	if err == nil {
 		for ; eit.Valid(); eit.Next() {
-			e, _, err := decodeEdgeRecord(eit.Value())
-			if err != nil {
+			k := eit.Key()
+			if len(k) <= len(prefEdge) {
 				continue
 			}
-			rp := nodeRepo[e.From]
+			from, _, ok := readEscapedSegment(k[len(prefEdge):])
+			if !ok {
+				continue
+			}
+			rp := nodeRepo[from]
 			if rp == "" {
 				continue
 			}
@@ -1493,15 +1593,18 @@ func (s *Store) AllRepoMemoryEstimates() map[string]graph.RepoMemoryEstimate {
 	eit, err := s.db.Iterator(prefEdge, prefixEnd(prefEdge))
 	if err == nil {
 		for ; eit.Valid(); eit.Next() {
-			raw := eit.Value()
-			e, _, err := decodeEdgeRecord(raw)
-			if err != nil {
+			k := eit.Key()
+			if len(k) <= len(prefEdge) {
 				continue
 			}
-			rp := nodeRepo[e.From]
+			from, _, ok := readEscapedSegment(k[len(prefEdge):])
+			if !ok {
+				continue
+			}
+			rp := nodeRepo[from]
 			if est, ok := out[rp]; ok {
 				est.EdgeCount++
-				est.EdgeBytes += uint64(len(raw))
+				est.EdgeBytes += uint64(len(k) + len(eit.Value()))
 				out[rp] = est
 			}
 		}

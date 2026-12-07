@@ -137,23 +137,40 @@ func (s *Store) ReadUnresolvedEdgePage(ctx context.Context, scan graph.Unresolve
 		if !ok {
 			continue
 		}
-		raw := it.Value()
-		if len(metaNeedle) > 0 && !bytes.Contains(raw, metaNeedle) {
+		suf := it.Value()
+		if len(suf) == 0 {
 			lastSeq = int64(seq)
 			continue
 		}
-		e, _, derr := decodeEdgeRecord(raw)
-		if derr != nil || e == nil {
+		id, ok := parseEdgeIdentitySuffix(suf)
+		if !ok {
 			lastSeq = int64(seq)
 			continue
 		}
 		if kindSet != nil {
-			if _, ok := kindSet[e.Kind]; !ok {
+			if _, ok := kindSet[id.Kind]; !ok {
 				lastSeq = int64(seq)
 				continue
 			}
 		}
-		rowBytes := len(raw) + 128
+		pKey := make([]byte, len(prefEdge)+len(suf))
+		copy(pKey, prefEdge)
+		copy(pKey[len(prefEdge):], suf)
+		raw, gerr := s.db.Get(pKey)
+		if gerr != nil || len(raw) == 0 {
+			lastSeq = int64(seq)
+			continue
+		}
+		if len(metaNeedle) > 0 && !bytes.Contains(raw, metaNeedle) {
+			lastSeq = int64(seq)
+			continue
+		}
+		e, _, derr := decodeEdgeRecordForID(id, raw, true)
+		if derr != nil || e == nil {
+			lastSeq = int64(seq)
+			continue
+		}
+		rowBytes := len(pKey) + len(raw) + 128
 		if len(page.Edges) > 0 && (len(page.Edges) >= maxRows || totalBytes+rowBytes > maxBytes) {
 			page.NextID = lastSeq
 			page.Exhausted = false
@@ -220,7 +237,7 @@ func (s *Store) ExpandFrontier(ids []string, forward bool, kinds []graph.EdgeKin
 				continue
 			}
 			for ; it.Valid(); it.Next() {
-				if e, _, err := decodeEdgeRecord(it.Value()); err == nil && e != nil {
+				if e, _, err := decodeEdgeFromKeyVal(it.Key(), it.Value(), true); err == nil && e != nil {
 					if _, ok := kset[e.Kind]; ok {
 						addEdge(e)
 					}
@@ -242,7 +259,7 @@ func (s *Store) ExpandFrontier(ids []string, forward bool, kinds []graph.EdgeKin
 					continue
 				}
 				for ; it.Valid(); it.Next() {
-					if e, _, err := decodeEdgeRecord(it.Value()); err == nil && e != nil {
+					if e, _, err := decodeEdgeFromKeyVal(it.Key(), it.Value(), true); err == nil && e != nil {
 						addEdge(e)
 					}
 				}
@@ -305,7 +322,7 @@ func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
 		defer it.Close()
 		out := make([]*graph.Edge, 0, int(s.edgeCount.Load()))
 		for ; it.Valid(); it.Next() {
-			if e, _, err := decodeEdgeRecordLight(it.Value()); err == nil {
+			if e, _, err := decodeEdgeFromKeyVal(it.Key(), it.Value(), false); err == nil {
 				out = append(out, e)
 			}
 		}
@@ -314,6 +331,8 @@ func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
 
 	seen := make(map[graph.EdgeKind]struct{}, len(kinds))
 	var out []*graph.Edge
+	const batchSize = 256
+	suffixes := make([][]byte, 0, batchSize)
 	for _, k := range kinds {
 		if _, dup := seen[k]; dup {
 			continue
@@ -325,11 +344,22 @@ func (s *Store) AllEdgesLight(kinds ...graph.EdgeKind) []*graph.Edge {
 			continue
 		}
 		for ; it.Valid(); it.Next() {
-			if e, _, err := decodeEdgeRecordLight(it.Value()); err == nil {
-				out = append(out, e)
+			key := it.Key()
+			if len(key) <= len(pref) {
+				continue
+			}
+			suf := make([]byte, len(key)-len(pref))
+			copy(suf, key[len(pref):])
+			suffixes = append(suffixes, suf)
+			if len(suffixes) >= batchSize {
+				out = append(out, s.loadEdgesByPrimarySuffixes(suffixes, false)...)
+				suffixes = suffixes[:0]
 			}
 		}
 		_ = it.Close()
+	}
+	if len(suffixes) > 0 {
+		out = append(out, s.loadEdgesByPrimarySuffixes(suffixes, false)...)
 	}
 	return out
 }
@@ -492,10 +522,12 @@ func (s *Store) EvictFiles(filePaths []string) (nodesRemoved, edgesRemoved int) 
 	edgesToDelete := make(map[edgeIdentity]uint64)
 	if len(edgePKeys) > 0 {
 		raws := s.getManyFast(edgePKeys)
-		for _, raw := range raws {
-			if len(raw) > 0 {
-				if e, seq, err := decodeEdgeRecordLight(raw); err == nil {
-					edgesToDelete[identityOf(e)] = seq
+		for i, raw := range raws {
+			if len(raw) >= 8 {
+				if id, ok := parseEdgeIdentitySuffix(edgePKeys[i][len(prefEdge):]); ok {
+					if seq, ok := decodeEdgeSeq(raw); ok {
+						edgesToDelete[id] = seq
+					}
 				}
 			}
 		}
@@ -505,8 +537,10 @@ func (s *Store) EvictFiles(filePaths []string) (nodesRemoved, edgesRemoved int) 
 		outPref := makePrefix(prefEdgeOut, n.ID)
 		if oit, err := s.db.Iterator(outPref, prefixEnd(outPref)); err == nil {
 			for ; oit.Valid(); oit.Next() {
-				if e, seq, err := decodeEdgeRecordLight(oit.Value()); err == nil {
-					edgesToDelete[identityOf(e)] = seq
+				if id, ok := parseEdgeOutKey(oit.Key()); ok {
+					if seq, ok := decodeEdgeSeq(oit.Value()); ok {
+						edgesToDelete[id] = seq
+					}
 				}
 			}
 			_ = oit.Close()
@@ -514,8 +548,8 @@ func (s *Store) EvictFiles(filePaths []string) (nodesRemoved, edgesRemoved int) 
 		inPref := makePrefix(prefEdgeIn, n.ID)
 		if iit, err := s.db.Iterator(inPref, prefixEnd(inPref)); err == nil {
 			for ; iit.Valid(); iit.Next() {
-				if e, seq, err := decodeEdgeRecordLight(iit.Value()); err == nil {
-					edgesToDelete[identityOf(e)] = seq
+				if id, seq, ok := parseEdgeInKey(iit.Key()); ok {
+					edgesToDelete[id] = seq
 				}
 			}
 			_ = iit.Close()
@@ -584,23 +618,10 @@ func (s *Store) EdgesByKinds(kinds []graph.EdgeKind) iter.Seq[*graph.Edge] {
 				continue
 			}
 			seenKind[k] = struct{}{}
-			pref := makePrefix(prefEdgeKind, string(k))
-			it, err := s.db.Iterator(pref, prefixEnd(pref))
-			if err != nil {
-				continue
-			}
-			stopped := false
-			for ; it.Valid(); it.Next() {
-				if e, _, derr := decodeEdgeRecord(it.Value()); derr == nil {
-					if !yield(e) {
-						stopped = true
-						break
-					}
+			for e := range s.EdgesByKind(k) {
+				if !yield(e) {
+					return
 				}
-			}
-			_ = it.Close()
-			if stopped {
-				return
 			}
 		}
 	}
