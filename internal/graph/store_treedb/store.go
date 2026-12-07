@@ -55,6 +55,8 @@ func Open(dir string) (*Store, error) {
 	opts.MemtableMode = "btree"
 	opts.Durability = treedb.DurabilityWALOnRelaxed
 	opts.ValueLog.PointerThreshold = 1024 // keep small node/edge records inline in B+Tree leaves
+	opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
+	opts.ValueLog.BlockCodec = treedb.ValueLogBlockZSTD
 	opts.ValueLog.GroupedFrameCacheMaxBytes = 4 << 20
 	return OpenWithOptions(opts)
 }
@@ -1625,7 +1627,9 @@ func (s *Store) Compact() error {
 	if err := s.db.Checkpoint(); err != nil {
 		return err
 	}
-	if _, err := s.db.CompactStorage(context.Background(), treedb.CompactStorageOptions{}); err != nil {
+	if _, err := s.db.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+		LeafPackForce: true,
+	}); err != nil {
 		return err
 	}
 	return s.db.Checkpoint()
